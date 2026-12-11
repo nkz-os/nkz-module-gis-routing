@@ -1,5 +1,10 @@
+from types import SimpleNamespace
+
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
+from app.api import operations
 from app.main import create_app
 
 
@@ -12,73 +17,114 @@ def _tenant_dispatch(_tenant_id: str):
     return dispatch
 
 
-async def _no_other_active(*_args, **_kwargs):
-    return None
+OP = "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-1"
 
 
-def test_close_operation_session_ok(monkeypatch):
+@pytest.fixture
+def session(monkeypatch):
+    """POST start/close against one stored operation; `writes` is what reached the broker."""
+    state = SimpleNamespace(
+        entity={"id": OP, "type": "AgriParcelOperation", "status": {"type": "Property", "value": "planned"}},
+        error=None, other=None, writes=[], tenants=[])
+
+    class Orion:
+        def __init__(self, tenant_id, **_kw):
+            state.tenants.append(tenant_id)
+
+        async def get_entity(self, _id):
+            if state.error:
+                raise state.error
+            return state.entity
+
+        async def close(self):
+            pass
+
+    async def patch(operation_id, payload, tenant_id):
+        state.writes.append((operation_id, payload, tenant_id))
+
+    async def other(*_a, **_kw):
+        return state.other
+
+    monkeypatch.setattr(operations, "OrionClient", Orion)
+    monkeypatch.setattr(operations, "patch_orion_operation", patch)
+    monkeypatch.setattr(operations, "find_other_active_operation_id", other)
     client = TestClient(create_app())
+    when = {"start": {"start_date": "2026-05-06T14:00:00Z"}, "close": {"end_date": "2026-05-06T16:00:00Z"}}
 
-    response = client.post(
-        "/api/routing/operations/session/close",
-        json={
-            "operation_id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-1",
-            "end_date": "2026-05-06T14:00:00Z",
-            "status": "ended",
-        },
-    )
+    def post(action, **extra):
+        return client.post(f"/api/routing/operations/session/{action}",
+                           json={"operation_id": OP, **when[action], **extra})
 
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["success"] is True
-    assert "marked for closure" in payload["message"]
+    def status(value):
+        state.entity["status"]["value"] = value
+
+    state.post, state.status = post, status
+    return state
 
 
-def test_start_operation_session_ok(monkeypatch):
-    monkeypatch.setattr(
-        "app.api.operations.find_other_active_operation_id",
-        _no_other_active,
-    )
-    client = TestClient(create_app())
-
-    response = client.post(
-        "/api/routing/operations/session/start",
-        json={
-            "operation_id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-10",
-            "start_date": "2026-05-06T14:00:00Z",
-            "status": "in_progress",
-        },
-    )
-
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["success"] is True
-    assert "marked as started" in payload["message"]
+@pytest.mark.parametrize("action,before,after", [("start", "planned", "in_progress"), ("close", "in_progress", "ended")])
+def test_a_session_moves_the_operation_one_step(session, action, before, after):
+    session.status(before)
+    # The status the client sends is not the one written.
+    assert session.post(action, status="completed").status_code == 200
+    [(operation_id, payload, tenant_id)] = session.writes
+    assert (operation_id, payload["status"]["value"], tenant_id) == (OP, after, "tenant-a")
+    assert session.tenants == ["tenant-a"]
 
 
-async def _other_active(*_args, **_kwargs):
-    return "urn:ngsi-ld:AgriParcelOperation:tenant-a:existing-active"
+@pytest.mark.parametrize("action,status", [
+    *(("start", s) for s in ("completed", "ended", "cancelled", "incomplete", "needs_review", "issued", "")),
+    *(("close", s) for s in ("completed", "planned", "cancelled", "incomplete", "needs_review", "issued", ""))])
+def test_an_operation_in_another_state_is_left_alone(session, action, status):
+    session.status(status)
+    r = session.post(action)
+    assert r.status_code == 422
+    assert r.json()["detail"]["error"]["status"] == status
+    assert session.writes == []
 
 
-def test_start_operation_session_conflict(monkeypatch):
-    monkeypatch.setattr(
-        "app.api.operations.find_other_active_operation_id",
-        _other_active,
-    )
-    client = TestClient(create_app())
+@pytest.mark.parametrize("action,status", [("start", "in_progress"), ("close", "ended")])
+def test_a_repeated_request_answers_the_same_and_writes_nothing(session, action, status):
+    session.status(status)
+    assert session.post(action).json()["success"] is True
+    assert session.writes == []
 
-    response = client.post(
-        "/api/routing/operations/session/start",
-        json={
-            "operation_id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-new",
-            "start_date": "2026-05-06T14:00:00Z",
-            "status": "in_progress",
-        },
-    )
 
-    assert response.status_code == 409
-    detail = response.json()["detail"]
-    assert detail["error"]["code"] == "ACTIVE_OPERATION_CONFLICT"
+@pytest.mark.parametrize("action", ["start", "close"])
+def test_only_an_operation(session, action):
+    session.entity = {"id": OP, "type": "AgriParcel", "status": {"type": "Property", "value": "planned"}}
+    assert session.post(action).status_code == 404
+    assert session.writes == []
+
+
+@pytest.mark.parametrize("action", ["start", "close"])
+@pytest.mark.parametrize("bad", ["urn:ngsi-ld:AgriParcel:tenant-a:p1", "../" + OP, OP + "/../x", OP + "?a=b", OP + "#x",
+                                 OP + "%2F", OP + "\n", ""])
+def test_the_id_is_an_operation_id_and_nothing_else(session, action, bad):
+    assert session.post(action, operation_id=bad).status_code == 422
+    assert session.tenants == [] and session.writes == []
+
+
+def _broker_error(code):
+    request = httpx.Request("GET", "http://broker")
+    return httpx.HTTPStatusError("x", request=request, response=httpx.Response(code, request=request))
+
+
+@pytest.mark.parametrize("action", ["start", "close"])
+@pytest.mark.parametrize("error,code", [(_broker_error(404), 404), (_broker_error(400), 404), (_broker_error(503), 502),
+                                        (httpx.ConnectError("down"), 502)])
+def test_an_operation_that_cannot_be_read_is_not_changed(session, action, error, code):
+    session.error = error
+    assert session.post(action).status_code == code
+    assert session.writes == []
+
+
+def test_start_operation_session_conflict(session):
+    session.other = "urn:ngsi-ld:AgriParcelOperation:tenant-a:existing-active"
+    r = session.post("start")
+    assert r.status_code == 409
+    assert r.json()["detail"]["error"]["code"] == "ACTIVE_OPERATION_CONFLICT"
+    assert session.writes == []
 
 
 async def _empty_in_progress(*_args, **_kwargs):
@@ -129,35 +175,6 @@ def test_get_active_operation_ok(monkeypatch):
     assert op["id"].endswith("op-active")
     assert op["status"] == "in_progress"
     assert "p1" in op["parcel_id"]
-
-
-def test_close_after_start_ok(monkeypatch):
-    """Close remains allowed after a start ack (background patch)."""
-    monkeypatch.setattr(
-        "app.api.operations.find_other_active_operation_id",
-        _no_other_active,
-    )
-    client = TestClient(create_app())
-
-    start = client.post(
-        "/api/routing/operations/session/start",
-        json={
-            "operation_id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-seq",
-            "start_date": "2026-05-06T14:00:00Z",
-            "status": "in_progress",
-        },
-    )
-    assert start.status_code == 200
-
-    close = client.post(
-        "/api/routing/operations/session/close",
-        json={
-            "operation_id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:op-seq",
-            "end_date": "2026-05-06T16:00:00Z",
-            "status": "ended",
-        },
-    )
-    assert close.status_code == 200
 
 
 def test_get_operation_coverage_not_found(monkeypatch):

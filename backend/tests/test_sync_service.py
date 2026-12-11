@@ -8,7 +8,7 @@ validation, and stale-client conflict detection.
 import pytest
 from unittest.mock import AsyncMock
 
-from app.services.sync_service import SyncService, SyncConflictError
+from app.services.sync_service import PushRefusedError, SyncService, SyncConflictError
 
 
 @pytest.fixture
@@ -219,3 +219,49 @@ class TestSyncServicePush:
             0,
         )
         assert sync_svc._server_timestamps["test"] == result["timestamp"]
+
+
+_OP = "urn:ngsi-ld:AgriParcelOperation:test:op1"
+
+
+_MACHINE = "urn:ngsi-ld:ManufacturingMachine:test:m1"
+_PARCEL = "urn:ngsi-ld:AgriParcel:test:p1"
+
+
+async def _refused(svc, changes):
+    with pytest.raises(PushRefusedError):
+        await svc.push(["parcels", "equipment", "operations"], "test", changes, 0)
+    svc._orion.create_entity.assert_not_called()
+    svc._orion.update_entity_attrs.assert_not_called()
+    svc._orion.delete_entity.assert_not_called()
+
+
+@pytest.mark.parametrize("delta", [
+    {"created": [{"id": "loc1"}]}, {"updated": [{"id": "x", "remote_id": _OP}]}, {"deleted": [_OP]}])
+async def test_push_never_writes_operations(sync_svc, delta):
+    """Nor anything else of that push."""
+    await _refused(sync_svc, {"parcels": {"created": [{"id": "p1", "name": "P1"}]}, "operations": delta})
+
+
+@pytest.mark.parametrize("collection,other", [("parcels", _MACHINE), ("equipment", _PARCEL)])
+@pytest.mark.parametrize("bad", [
+    _OP, None, f"x/../{_OP}", "../" + _OP, _OP.replace(":", "%3A"), f" {_OP}", "p1", "", 7,
+    "/{own}", "{own}/../" + _OP, "{own}?type=x", "{own}#x", "{own}%2F..", "{own}\n"])
+async def test_push_accepts_only_ids_of_its_collection(sync_svc, collection, other, bad):
+    own = {"parcels": _PARCEL, "equipment": _MACHINE}[collection]
+    target = other if bad is None else bad.replace("{own}", own) if isinstance(bad, str) else bad
+    await _refused(sync_svc, {collection: {"deleted": [target]}})
+    if target:  # a record with no remote id yet is skipped, as always
+        await _refused(sync_svc, {collection: {"updated": [{"id": "x", "remote_id": target}]}})
+
+
+async def test_push_still_changes_its_own(sync_svc):
+    await sync_svc.push(["parcels", "equipment"], "test", {
+        "parcels": {"updated": [{"id": "x", "remote_id": _PARCEL, "name": "n"}]}, "equipment": {"deleted": [_MACHINE]}}, 0)
+    assert sync_svc._orion.update_entity_attrs.await_args.args[0] == _PARCEL
+    sync_svc._orion.delete_entity.assert_awaited_once_with(_MACHINE)
+
+
+async def test_push_with_no_operation_changes_is_accepted(sync_svc):
+    changes = {"operations": {"created": [], "updated": [], "deleted": []}}
+    assert "timestamp" in await sync_svc.push(["parcels", "operations"], "test", changes, 0)

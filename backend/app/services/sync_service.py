@@ -6,8 +6,9 @@ operations that bridge the mobile WatermelonDB layer with the server-side
 NGSI-LD entities via Orion-LD and TimescaleDB materialized sync tables.
 """
 
-import time
 import logging
+import re
+import time
 from app.services.timescale_client import TimescaleDBClient
 from nkz_platform_sdk.orion import OrionClient
 
@@ -24,6 +25,34 @@ class SyncConflictError(Exception):
     def __init__(self, message: str, server_timestamp: int):
         super().__init__(message)
         self.server_timestamp = server_timestamp
+
+
+class PushRefusedError(Exception):
+    """Raised when a push names something its collection does not hold."""
+
+
+# What a push may change, per collection. Operations are not here: a completed one may be a legal
+# record, so it changes only through its own routes, which check its state. A full match, since the
+# id goes into the broker's URL.
+_PUSHABLE_ID = {
+    "parcels": re.compile(r"urn:ngsi-ld:(AgriParcel|Parcel|OliveGrove|Vineyard):[A-Za-z0-9:._-]+"),
+    "equipment": re.compile(r"urn:ngsi-ld:(ManufacturingMachine|AgriEquipment):[A-Za-z0-9:._-]+"),
+}
+
+
+def _check_pushable(changes: dict) -> None:
+    """Refuse the whole push if any record is not of the collection it comes under."""
+    for collection, delta in changes.items():
+        delta = delta or {}
+        pattern = _PUSHABLE_ID.get(collection)
+        if pattern is None:
+            if any(delta.get(k) for k in ("created", "updated", "deleted")):
+                raise PushRefusedError(f"{collection} cannot be written through sync.")
+            continue
+        targets = [r["remote_id"] for r in delta.get("updated") or [] if r.get("remote_id")]
+        for target in [*targets, *(delta.get("deleted") or [])]:
+            if not (isinstance(target, str) and pattern.fullmatch(target)):
+                raise PushRefusedError(f"An id is not one of {collection}.")
 
 
 class SyncService:
@@ -113,6 +142,9 @@ class SyncService:
             ``{"changes": {col: {created, updated, deleted}}, "timestamp": int}``
         """
         self._validate_collections(collections)
+
+        # Before any write: a refused push changes nothing.
+        _check_pushable(changes)
 
         # Conflict detection
         server_ts = self._server_timestamps.get(tenant_id, 0)
@@ -285,37 +317,7 @@ class SyncService:
                 },
             }
 
-        else:  # operations
-            return {
-                "id": (
-                    f"urn:ngsi-ld:AgriParcelOperation:{tenant_id}:"
-                    f"{record.get('id', '')[:8]}"
-                ),
-                "type": "AgriParcelOperation",
-                "name": {
-                    "type": "Property",
-                    "value": (
-                        f"{record.get('operation_type', '')} - "
-                        f"{record.get('id', '')[:8]}"
-                    ),
-                },
-                "operationType": {
-                    "type": "Property",
-                    "value": record.get("operation_type", ""),
-                },
-                "status": {
-                    "type": "Property",
-                    "value": record.get("status", "planned"),
-                },
-                "location": {
-                    "type": "GeoProperty",
-                    "value": _parse_json(record.get("ab_line_geojson", "{}")),
-                },
-                "dateModified": {
-                    "type": "Property",
-                    "value": {"@type": "DateTime", "@value": now_iso},
-                },
-            }
+        raise ValueError(f"INVALID_COLLECTION: {collection}")
 
     def _to_ngsild_attrs(self, collection: str, record: dict) -> dict:
         """Build a partial NGSI-LD attribute fragment for PATCH operations."""
@@ -333,13 +335,7 @@ class SyncService:
                     "value": record.get("implement_width"),
                 },
             }
-        else:  # operations
-            return {
-                "status": {
-                    "type": "Property",
-                    "value": record.get("status", "planned"),
-                },
-            }
+        raise ValueError(f"INVALID_COLLECTION: {collection}")
 
 
 def _parse_json(s: str) -> dict:

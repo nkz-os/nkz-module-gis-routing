@@ -84,7 +84,7 @@ Web UI (Module Federation 2.0 remote)
 | `GET`  | `/api/routing/operations/active` | Get active operation |
 | `GET`  | `/api/routing/operations/coverage/{id}` | Get operation coverage |
 | `GET`  | `/api/routing/sync` | WatermelonDB pull (delta sync) |
-| `POST` | `/api/routing/sync` | WatermelonDB push (conflict detection) |
+| `POST` | `/api/routing/sync` | WatermelonDB push (conflict detection; never operations) |
 | `GET`  | `/health` | Health check (no auth) |
 
 ## Development

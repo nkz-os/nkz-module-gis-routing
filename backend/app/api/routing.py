@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from typing import Annotated, Optional, Literal, Union
 
 import httpx
-from app.services.sync_service import SyncService, SyncConflictError
+from app.services.sync_service import PushRefusedError, SyncService, SyncConflictError
 from nkz_platform_sdk.notify_auth import accept_master_from_env, verify_notification
 from nkz_platform_sdk.orion import OrionClient
 from app.services.timescale_client import TimescaleDBClient
@@ -485,6 +485,9 @@ async def push_changes(request: Request, collections: str = Query(..., descripti
     except ValueError as e:
         raise HTTPException(status_code=400,
             detail={"error": {"code": "INVALID_COLLECTION", "message": str(e)}})
+    except PushRefusedError as e:
+        raise HTTPException(status_code=400,
+            detail={"error": {"code": "PUSH_REFUSED", "message": str(e)}})
     except SyncConflictError as e:
         raise HTTPException(status_code=409,
             detail={"error": {"code": "CONFLICT", "message": str(e),

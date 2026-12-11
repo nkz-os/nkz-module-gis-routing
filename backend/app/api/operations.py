@@ -1,14 +1,16 @@
 from nkz_platform_sdk.auth import require_auth, AuthContext
+from nkz_platform_sdk.orion import OrionClient
 import logging
 import httpx
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, NoReturn
 from app.services.timescale_client import TimescaleDBClient
 from app.services.coverage_service import CoverageService
 from app.services.active_operation_service import (
     find_in_progress_operations,
     find_other_active_operation_id,
+    _property_str,
     summarize_active,
 )
 from app.config import get_settings
@@ -26,15 +28,43 @@ def _resolve_tenant_id(request: Request) -> Optional[str]:
         or request.headers.get("fiware-service")
     )
 
+# The id goes into the broker's URL.
+_OPERATION_ID = r"^urn:ngsi-ld:AgriParcelOperation:[A-Za-z0-9:._-]+$"
+
+
+# The status is never taken from the request: the route decides it. Older clients still send one.
 class SessionStartRequest(BaseModel):
-    operation_id: str = Field(..., description="URN of the AgriParcelOperation in Orion-LD")
+    operation_id: str = Field(..., pattern=_OPERATION_ID, description="URN of the AgriParcelOperation in Orion-LD")
     start_date: str = Field(..., description="ISO 8601 Start DateTime of the operation")
-    status: str = Field(default="in_progress", description="Status to patch, usually 'in_progress'")
 
 class SessionCloseRequest(BaseModel):
-    operation_id: str = Field(..., description="URN of the AgriParcelOperation in Orion-LD")
+    operation_id: str = Field(..., pattern=_OPERATION_ID, description="URN of the AgriParcelOperation in Orion-LD")
     end_date: str = Field(..., description="ISO 8601 End DateTime of the operation")
-    status: str = Field(default="ended", description="Status to patch. Must be 'ended', 'finished', etc.")
+
+
+def _refuse(status_code: int, code: str, message: str, **extra) -> NoReturn:
+    raise HTTPException(status_code=status_code, detail={"error": {"code": code, "message": message, **extra}})
+
+
+async def _current_status(tenant_id: str, operation_id: str) -> str:
+    """The stored status of an operation. Never assumed: not reading it refuses the change."""
+    settings = get_settings()
+    orion = OrionClient(tenant_id, base_url=settings.context_broker_url, context_url=settings.ngsi_ld_context)
+    try:
+        entity = await orion.get_entity(operation_id)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code in (400, 404):
+            _refuse(404, "OPERATION_NOT_FOUND", "Operation not found")
+        logger.error("Failed to read operation %s tenant=%s: %s", operation_id, tenant_id, e)
+        _refuse(502, "OPERATION_STORE_UNAVAILABLE", "Operation store unavailable")
+    except httpx.HTTPError as e:
+        logger.error("Failed to read operation %s tenant=%s: %s", operation_id, tenant_id, e)
+        _refuse(502, "OPERATION_STORE_UNAVAILABLE", "Operation store unavailable")
+    finally:
+        await orion.close()
+    if str(entity.get("type") or "").rsplit("/", 1)[-1] != "AgriParcelOperation":
+        _refuse(404, "OPERATION_NOT_FOUND", "Operation not found")
+    return _property_str(entity, "status").strip().lower()
 
 async def patch_orion_operation(operation_id: str, payload: dict, tenant_id: str):
     """
@@ -72,11 +102,17 @@ async def close_operation_session(request: Request, session_req: SessionCloseReq
             detail={"error": {"code": "TENANT_NOT_FOUND",
                               "message": "Tenant not found or token missing tenant_id claim"}})
 
+    current = await _current_status(tenant_id, session_req.operation_id)
+    if current == "ended":  # a repeated request: the first one may have lost its answer
+        return {"success": True, "message": f"Operation {session_req.operation_id} is already closed."}
+    if current != "in_progress":
+        _refuse(422, "OPERATION_NOT_IN_PROGRESS", "Only an operation in progress can be closed.", status=current)
+
     # Create strict NGSI-LD Property patching payload for standard entity
     orion_payload = {
         "status": {
             "type": "Property",
-            "value": session_req.status
+            "value": "ended"
         },
         "endDate": {
             "type": "Property",
@@ -106,6 +142,14 @@ async def start_operation_session(request: Request, session_req: SessionStartReq
             detail={"error": {"code": "TENANT_NOT_FOUND",
                               "message": "Tenant not found or token missing tenant_id claim"}})
 
+    # A phone works from its own copy, which may be old: what is stored decides. Not 409, which
+    # clients show as "another operation is running".
+    current = await _current_status(tenant_id, session_req.operation_id)
+    if current == "in_progress":  # a repeated request: keep the first start
+        return {"success": True, "message": f"Operation {session_req.operation_id} is already started."}
+    if current != "planned":
+        _refuse(422, "OPERATION_NOT_PLANNED", "Only a planned operation can be started.", status=current)
+
     conflict_id = await find_other_active_operation_id(tenant_id, session_req.operation_id)
     if conflict_id:
         raise HTTPException(
@@ -122,7 +166,7 @@ async def start_operation_session(request: Request, session_req: SessionStartReq
     orion_payload = {
         "status": {
             "type": "Property",
-            "value": session_req.status
+            "value": "in_progress"
         },
         "startDate": {
             "type": "Property",
