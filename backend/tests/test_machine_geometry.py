@@ -118,3 +118,17 @@ def test_roles_are_read_like_the_machine_list_reads_them():
 def test_a_zero_tractor_radius_counts_as_missing():
     legacy = {**DRILL, "minTurningRadius": 7.0}
     assert machine_geometry({**TRACTOR, "minTurningRadius": 0}, legacy).radius == 7.0
+
+
+def test_robot_and_rover_categories_classify_as_tractor_power_unit():
+    from app.services.coverage.machine_geometry import machine_role
+
+    for cat in ("robot", "rover", "autonomous_rover", "Robot"):
+        assert machine_role(cat) == "tractor"
+    rover = {"category": "robot", "minTurningRadius": 1.65, "trackWidth": 1.1, "steeringType": "ackermann",
+             "hitchOffsetX": -0.95}
+    check_roles(rover, DRILL, tractor_id="urn:rover", implement_id="urn:drill")
+    g = machine_geometry(rover, DRILL)
+    assert (g.width, g.radius, g.track) == (4.0, 1.65, 1.1)
+    with pytest.raises(PlanError):
+        check_roles(None, rover, tractor_id=None, implement_id="urn:rover")

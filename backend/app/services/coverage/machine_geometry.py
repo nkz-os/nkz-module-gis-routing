@@ -38,7 +38,7 @@ def _num(machine: dict | None, key: str) -> float | None:
 def machine_role(category) -> str:
     """tractor | implement | unknown, accepting the aliases older entities carry."""
     value = str(category or "").strip().lower()
-    if value in {"tractor", "tractors", "vehicle", "power_unit"}:
+    if value in {"tractor", "tractors", "vehicle", "power_unit", "robot", "rover", "autonomous_rover"}:
         return "tractor"
     if value in {"implement", "apero", "tool", "attachment"}:
         return "implement"
