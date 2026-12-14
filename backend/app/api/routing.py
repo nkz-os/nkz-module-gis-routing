@@ -28,6 +28,7 @@ from typing import Annotated, Optional, Literal, Union
 
 import httpx
 from app.services.sync_service import PushRefusedError, SyncService, SyncConflictError
+from app.services.context_aliases import names_of
 from nkz_platform_sdk.notify_auth import accept_master_from_env, verify_notification
 from nkz_platform_sdk.orion import OrionClient
 from app.services.timescale_client import TimescaleDBClient
@@ -58,8 +59,12 @@ _PATTERN_ALIASES = {"ab-line": "boustrophedon", "ab-skip": "snake"}
 
 
 def _relationship_target(entity: dict, key: str) -> str:
-    rel = entity.get(key, {}) or {}
-    return str(rel.get("object") or rel.get("value") or "")
+    for name in names_of(key):
+        rel = entity.get(name, {}) or {}
+        target = rel.get("object") or rel.get("value") if isinstance(rel, dict) else None
+        if target:
+            return str(target)
+    return ""
 
 
 def _machine_role_from_category(category: str) -> str:
