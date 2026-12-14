@@ -15,6 +15,7 @@ from typing import Optional
 
 from shapely.geometry import mapping
 
+from app.services.context_aliases import names_of
 from app.services.vra.prescription import persistable_prescription
 from nkz_platform_sdk.orion import OrionClient
 
@@ -33,9 +34,10 @@ def _prop(entity: dict, name: str, default=None):
 
 
 def _rel(entity: dict, name: str) -> Optional[str]:
-    node = entity.get(name)
-    if isinstance(node, dict):
-        return node.get("object")
+    for key in names_of(name):
+        node = entity.get(key)
+        if isinstance(node, dict) and node.get("object"):
+            return node.get("object")
     return None
 
 
