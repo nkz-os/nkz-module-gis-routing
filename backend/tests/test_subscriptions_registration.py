@@ -108,7 +108,9 @@ async def test_platform_unavailable_touches_nothing():
 @respx.mock
 async def test_uninstalled_tenant_loses_only_these_subscriptions():
     _installs({"tenant-b": "disabled"})
-    respx.get(f"{ORION}/ngsi-ld/v1/subscriptions").mock(return_value=Response(200, json=[]))
+    listed = [{"id": sid, "type": "Subscription"} for sid in SUB_IDS]
+    listed.append({"id": "urn:ngsi-ld:Subscription:other-module:AgriParcel", "type": "Subscription"})
+    respx.get(f"{ORION}/ngsi-ld/v1/subscriptions").mock(return_value=Response(200, json=listed))
     delete = respx.delete(url__startswith=f"{ORION}/ngsi-ld/v1/subscriptions/").mock(
         return_value=Response(204)
     )
