@@ -54,7 +54,7 @@ const App: React.FC = () => {
 
   return (
     <ErrorBoundary>
-      <div className="space-y-3 p-3">
+      <div className="space-y-3 p-3 text-nkz-text-primary">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h1 className="text-nkz-lg font-semibold">{t('work.title')}</h1>
           <Tabs defaultValue="work" value={tab} onValueChange={(v) => {
