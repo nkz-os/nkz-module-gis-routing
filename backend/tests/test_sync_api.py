@@ -1,5 +1,5 @@
 """
-Integration tests for the sync API (GET/POST /sync) and generate endpoint.
+Integration tests for the sync API (GET /sync) and generate endpoint.
 
 Tests validate request validation, tenant extraction, and error responses.
 Full integration requires a running Orion-LD and TimescaleDB; these tests
@@ -65,51 +65,44 @@ class TestSyncPull:
         assert resp.status_code in [400, 404]
 
 
-class TestSyncPush:
-    """POST /sync endpoint tests."""
+class TestSyncIsReadOnly:
+    """The sync route only reads."""
 
-    def test_push_without_body_returns_422(self, client):
-        """POST without JSON body -> 422 (FastAPI cannot parse)."""
-        resp = client.post(
-            "/api/routing/sync",
-            params={"collections": "parcels"},
-        )
-        # 422 from FastAPI body parsing, 404 from tenant check, or 400 from body check
-        assert resp.status_code in [400, 404, 422]
+    @pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+    def test_no_write_method(self, client, monkeypatch, method):
+        written = []
 
-    def test_push_missing_changes_returns_400(self, client):
-        """POST with JSON body but missing 'changes' -> 400 INVALID_BODY."""
-        resp = client.post(
-            "/api/routing/sync",
-            params={"collections": "parcels"},
-            json={"last_pulled_at": 0},
-        )
-        assert resp.status_code in [400, 404]
+        class _Orion:
+            def __init__(self, *a, **k):
+                written.append("client")
 
-    def xtest_push_empty_changes_returns_400_or_404(self, client):
-        """Valid shape but no auth -> 404 (or 400 if validation fires first)."""
-        resp = client.post(
-            "/api/routing/sync",
-            params={"collections": "parcels"},
-            json={
-                "changes": {"parcels": {"created": [], "updated": [], "deleted": []}},
-                "last_pulled_at": 0,
-            },
+        monkeypatch.setattr("app.api.routing.OrionClient", _Orion)
+        resp = client.request(
+            method, "/api/routing/sync", params={"collections": "parcels,equipment"},
+            json={"changes": {
+                "parcels": {"deleted": ["urn:ngsi-ld:AgriParcel:tenant-a:p1"]},
+                "equipment": {"deleted": ["urn:ngsi-ld:ManufacturingMachine:tenant-a:m1"]},
+            }, "last_pulled_at": 0},
         )
-        # 404 TENANT_NOT_FOUND if route is reached before auth
-        assert resp.status_code in [400, 404]
+        assert resp.status_code == 405
+        assert written == []
 
-    def test_push_invalid_collection_returns_400(self, client):
-        """Unknown collection -> 400 INVALID_COLLECTION."""
-        resp = client.post(
-            "/api/routing/sync",
-            params={"collections": "does-not-exist"},
-            json={
-                "changes": {},
-                "last_pulled_at": 0,
-            },
-        )
-        assert resp.status_code in [400, 404]
+    def test_pull_still_answers(self, client, monkeypatch):
+        delta = {"created": [], "updated": [{"id": "p1"}], "deleted": []}
+
+        class _Timescale:
+            def __init__(self, *a, **k):
+                pass
+
+            async def get_changes(self, collection, tenant_id, last_pulled_at):
+                assert (tenant_id, last_pulled_at) == ("tenant-a", 5)
+                return delta
+
+        monkeypatch.setattr("app.api.routing.TimescaleDBClient", _Timescale)
+        resp = client.get("/api/routing/sync", params={
+            "collections": "parcels,equipment", "last_pulled_at": 5, "schema_version": 4})
+        assert resp.status_code == 200
+        assert resp.json()["changes"] == {"parcels": delta, "equipment": delta}
 
 
 class TestGenerate:

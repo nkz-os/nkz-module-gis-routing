@@ -296,3 +296,40 @@ def test_get_parcel_config_reads_every_attribute_form(monkeypatch, prefix):
     body = TestClient(create_app()).get("/api/routing/parcels/urn:ngsi-ld:AgriParcel:t1:p1/config").json()
     assert body["exclusionZones"] == _FC
     assert body["accessPoint"]["coordinates"] == [1.0, 2.0]
+
+
+_OTHER_IDS = [
+    "urn:ngsi-ld:Device:t1:d1",
+    "urn:ngsi-ld:ManufacturingMachine:t1:m1",
+    "urn:ngsi-ld:AgriParcelOperation:t1:o1",
+    "urn:ngsi-ld:AgriParcel:",
+    "urn:ngsi-ld:AgriParcel:t1:p1%3Ftype=x",
+    "urn:ngsi-ld:AgriParcel:t1:p1%23x",
+]
+
+
+@pytest.mark.parametrize("other", _OTHER_IDS)
+@pytest.mark.parametrize("method,payload", [
+    ("get", None),
+    ("put", {"accessPoint": {"type": "Point", "coordinates": [1.0, 2.0]}}),
+    ("put", {"accessPoint": None}),
+])
+def test_parcel_config_takes_only_parcels(monkeypatch, other, method, payload):
+    built = []
+    monkeypatch.setattr("app.api.parcel_config.OrionClient", lambda *a, **k: built.append(1))
+    resp = TestClient(create_app()).request(method, f"/api/routing/parcels/{other}/config", json=payload)
+    assert resp.status_code == 400
+    assert built == []
+
+
+@pytest.mark.parametrize("parcel_type", ["AgriParcel", "Parcel", "OliveGrove", "Vineyard"])
+def test_parcel_config_takes_every_parcel_type(monkeypatch, parcel_type):
+    fake = _FakeOrion()
+    monkeypatch.setattr("app.api.parcel_config.OrionClient", lambda *a, **k: fake)
+    urn = f"urn:ngsi-ld:{parcel_type}:t1:p1"
+    client = TestClient(create_app())
+    assert client.get(f"/api/routing/parcels/{urn}/config").status_code == 200
+    resp = client.put(f"/api/routing/parcels/{urn}/config",
+                      json={"accessPoint": {"type": "Point", "coordinates": [1.0, 2.0]}})
+    assert resp.status_code == 200
+    assert fake.patched[0] == urn

@@ -5,6 +5,7 @@ Stored as attributes on the AgriParcel entity in Orion-LD (source of truth).
 NGSI-LD strict; writes go only through OrionClient (no direct DB writes).
 """
 import logging
+import re
 import httpx
 from fastapi import APIRouter, Request, HTTPException
 from pydantic import BaseModel
@@ -16,6 +17,15 @@ from nkz_platform_sdk.orion import OrionClient
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["parcel-config"])
+
+
+# A full match, since the id goes into the broker's URL.
+_PARCEL_ID = re.compile(r"urn:ngsi-ld:(?:AgriParcel|Parcel|OliveGrove|Vineyard):[^/?#%\\\s]+")
+
+
+def _require_parcel_id(parcel_id: str) -> None:
+    if not _PARCEL_ID.fullmatch(parcel_id):
+        raise HTTPException(status_code=400, detail="parcel_id must be the NGSI-LD URN of a parcel")
 
 
 class ParcelConfig(BaseModel):
@@ -35,9 +45,7 @@ def _orion(tenant_id: str) -> OrionClient:
 @router.get("/parcels/{parcel_id}/config")
 async def get_parcel_config(request: Request, parcel_id: str, auth: AuthContext = require_auth()):
     """Get the persistent routing constraints for a parcel (accessPoint + exclusionZones)."""
-    tenant_id = auth.tenant_id
-    if not parcel_id.startswith("urn:ngsi-ld:"):
-        raise HTTPException(status_code=400, detail="parcel_id must be an NGSI-LD URN")
+    _require_parcel_id(parcel_id)
     orion = _orion(auth.tenant_id)
     try:
         try:
@@ -59,9 +67,7 @@ async def get_parcel_config(request: Request, parcel_id: str, auth: AuthContext 
 @router.put("/parcels/{parcel_id}/config")
 async def put_parcel_config(request: Request, parcel_id: str, body: ParcelConfig, auth: AuthContext = require_auth()):
     """Persist routing constraints for a parcel into Orion-LD (source of truth)."""
-    tenant_id = auth.tenant_id
-    if not parcel_id.startswith("urn:ngsi-ld:"):
-        raise HTTPException(status_code=400, detail="parcel_id must be an NGSI-LD URN")
+    _require_parcel_id(parcel_id)
     attrs: dict = {}
     # Explicit null (present in the body) removes the attribute; absent leaves it.
     remove_access = "accessPoint" in body.model_fields_set and body.accessPoint is None

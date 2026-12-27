@@ -39,7 +39,7 @@ Precision agriculture guidance module for the Nekazari platform. Interactive rou
 **Export & Handoff**
 - ISOXML 11783-10 (ISOBUS), GeoJSON, GPX export
 - Mobile handoff: copy operation ID → NKZ Mobile → sync → execute
-- WatermelonDB delta pull/push for offline-first mobile apps
+- WatermelonDB delta pull for offline-first mobile apps
 
 **Internationalization**
 - 6 languages: Catalan, English, Spanish, Basque, French, Portuguese
@@ -47,7 +47,7 @@ Precision agriculture guidance module for the Nekazari platform. Interactive rou
 ## Architecture
 
 ```
-nkz-mobile (WatermelonDB) ←→ GET/POST /api/routing/sync
+nkz-mobile (WatermelonDB) ←── GET /api/routing/sync
 Web UI (Module Federation 2.0 remote)
   ├── Module page (/gis-routing) — routing wizard + SVG preview
   └── Viewer slots
@@ -84,7 +84,6 @@ Web UI (Module Federation 2.0 remote)
 | `GET`  | `/api/routing/operations/active` | Get active operation |
 | `GET`  | `/api/routing/operations/coverage/{id}` | Get operation coverage |
 | `GET`  | `/api/routing/sync` | WatermelonDB pull (delta sync) |
-| `POST` | `/api/routing/sync` | WatermelonDB push (conflict detection; never operations) |
 | `GET`  | `/health` | Health check (no auth) |
 
 ## Development
