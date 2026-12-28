@@ -2,8 +2,8 @@ from nkz_platform_sdk.auth import require_auth, AuthContext
 """
 GIS Routing - Sync API with WatermelonDB protocol and route generation.
 
-Provides WatermelonDB-compatible GET/POST /sync endpoints for delta-based
-offline sync, plus the existing POST /routing/generate endpoint with
+Provides a WatermelonDB-compatible GET /sync endpoint for delta-based
+offline reads, plus the existing POST /routing/generate endpoint with
 Orion-LD persistence.
 """
 
@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from typing import Annotated, Optional, Literal, Union
 
 import httpx
-from app.services.sync_service import PushRefusedError, SyncService, SyncConflictError
+from app.services.sync_service import SyncService
 from app.services.context_aliases import names_of
 from nkz_platform_sdk.notify_auth import accept_master_from_env, verify_notification
 from nkz_platform_sdk.orion import OrionClient
@@ -428,12 +428,8 @@ VALID_COLLECTIONS = {"parcels", "equipment", "operations"}
 
 
 
-def _build_sync_service(tenant_id: str) -> SyncService:
-    settings = get_settings()
-    orion = OrionClient(tenant_id=tenant_id, base_url=settings.context_broker_url,
-                          context_url=settings.ngsi_ld_context)
-    ts = TimescaleDBClient(dsn=settings.database_url)
-    return SyncService(timescale=ts, orion=orion)
+def _build_sync_service() -> SyncService:
+    return SyncService(timescale=TimescaleDBClient(dsn=get_settings().database_url))
 
 
 @router.get("/sync")
@@ -449,7 +445,7 @@ async def pull_changes(request: Request, collections: str = Query(..., descripti
             detail={"error": {"code": "INVALID_COLLECTION",
                               "message": f"Unknown collection(s): {', '.join(sorted(invalid))}"}})
     tenant_id = auth.tenant_id
-    sync_svc = _build_sync_service(tenant_id)
+    sync_svc = _build_sync_service()
     try:
         result = await sync_svc.pull(collections=col_list, tenant_id=tenant_id,
                                       last_pulled_at=last_pulled_at,
@@ -459,44 +455,6 @@ async def pull_changes(request: Request, collections: str = Query(..., descripti
         code = "INVALID_SCHEMA" if "INVALID_SCHEMA" in msg else "INVALID_COLLECTION"
         raise HTTPException(status_code=400,
                             detail={"error": {"code": code, "message": msg}})
-    return JSONResponse(content=result)
-
-
-@router.post("/sync")
-async def push_changes(request: Request, collections: str = Query(..., description="Comma-separated collection names"),
-    auth: AuthContext = require_auth()
-):
-    col_list = [c.strip() for c in collections.split(",") if c.strip()]
-    invalid = set(col_list) - VALID_COLLECTIONS
-    if invalid:
-        raise HTTPException(status_code=400,
-            detail={"error": {"code": "INVALID_COLLECTION",
-                              "message": f"Unknown collection(s): {', '.join(sorted(invalid))}"}})
-    tenant_id = auth.tenant_id
-    # Read raw body
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=422, detail="Invalid JSON body")
-    if not body or "changes" not in body:
-        raise HTTPException(status_code=400,
-            detail={"error": {"code": "INVALID_BODY",
-                              "message": "Missing 'changes' in request body"}})
-    sync_svc = _build_sync_service(tenant_id)
-    try:
-        result = await sync_svc.push(collections=col_list, tenant_id=tenant_id,
-                                      changes=body["changes"],
-                                      last_pulled_at=body.get("last_pulled_at", 0))
-    except ValueError as e:
-        raise HTTPException(status_code=400,
-            detail={"error": {"code": "INVALID_COLLECTION", "message": str(e)}})
-    except PushRefusedError as e:
-        raise HTTPException(status_code=400,
-            detail={"error": {"code": "PUSH_REFUSED", "message": str(e)}})
-    except SyncConflictError as e:
-        raise HTTPException(status_code=409,
-            detail={"error": {"code": "CONFLICT", "message": str(e),
-                              "server_timestamp": e.server_timestamp}})
     return JSONResponse(content=result)
 
 
