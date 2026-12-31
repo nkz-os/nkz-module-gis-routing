@@ -201,9 +201,9 @@
   },
   "cockpit": {
     "gate": "Portón",
-    "noGo": "No-go",
+    "noGo": "Prohibido",
     "workRoute": "Ruta",
-    "transit": "Transit",
+    "transit": "Tránsito",
     "pattern": "Patrón",
     "equipment": "Equipo",
     "noEquipment": "Sin equipo",
